@@ -1,0 +1,42 @@
+# Example configuration for worktree-pool.
+# Replace repo_root and pool_root with paths on the same filesystem/volume.
+
+[pool]
+repo_root = "/path/to/your/repo"
+pool_root = "/path/to/your/worktree-pool"
+state_dir = ".worktree-pool"
+slot_prefix = "slot-"
+branch_prefix = "wt/"
+lock_namespace = "worktree-pool"
+target_ref = "refs/heads/main"
+max_slots = 16
+warm_target = 2
+seal_max_age_secs = 86400
+lock_timeout_ms = 5000
+move_retry_delays_ms = [150, 300, 500, 800]
+protected_branches = ["main", "master"]
+infra_path_patterns = []
+preserve_local_paths = [".env", ".env.local"]
+
+[reaper]
+start_time_tolerance_ms = 2000
+dead_owner_grace_secs = 30
+idle_ttl_secs = 0
+require_merged_for_removal = true
+dry_run_default = true
+
+[collision]
+max_workers = 8
+recent_commit_count = 10
+max_age_hours = 72
+clean_cache_ttl_secs = 600
+max_files_per_sibling = 200
+enable_clean_cache = true
+
+[merge_train]
+target_ref = "refs/heads/main"
+strategy = "no-ff"
+shared_tail_paths = []
+verify_command = []
+allow_remote_push = false
+keep_integration_slot = true

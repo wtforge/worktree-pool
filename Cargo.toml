@@ -1,0 +1,27 @@
+[package]
+name = "worktree-pool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Sub-second Git worktree warm-slot pool, PID-reuse-safe reaper, collision auditor, and local merge-train for multi-agent coding workflows."
+repository = "https://github.com/wtforge/worktree-pool"
+homepage = "https://github.com/wtforge/worktree-pool"
+documentation = "https://docs.rs/worktree-pool"
+readme = "README.md"
+keywords = ["git", "worktree", "ai-agents", "merge-train", "developer-tools"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+    "Cargo.toml",
+    "src/**",
+    "tests/**",
+    "README.md",
+    "README.zh-CN.md",
+    "llms.txt",
+    "BENCHMARKS.md",
+    "worktree-pool.example.toml",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[dependencies]

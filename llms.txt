@@ -1,0 +1,42 @@
+# worktree-pool
+
+> Zero-dependency Rust CLI and library for multi-agent Git worktree workflows: warm-slot pooling, `(pid, start_time_utc_ms)` PID-reuse-safe lock reaping, parallel cross-worktree file collision auditing, and a local FIFO compare-and-swap merge-train.
+
+## Key Facts
+- Repository: https://github.com/wtforge/worktree-pool (private incubation pending final Clean-Room review)
+- Toolkit: Part of the `wtforge` open-source engineering suite
+- Origin: Extracted from Yilong Studio (by Elon Qian)
+- Language / MSRV: Rust 2021, MSRV 1.75
+- Runtime dependencies: none (pure `std`, OS process-start probing via Win32 FFI / `/proc` / `ps`)
+- License: `MIT OR Apache-2.0`
+- Configuration: TOML file (`--config`) + CLI overrides (`--repo`, `--pool-root`, etc.); zero hardcoded repo paths or branch prefixes
+
+## Documentation
+- [README.md](README.md): Pure-English overview, safety guarantees, quickstart, FAQ, and `wtforge` ecosystem
+- [README.zh-CN.md](README.zh-CN.md): Simplified Chinese documentation
+- [worktree-pool.example.toml](worktree-pool.example.toml): Complete neutral TOML configuration template
+- [BENCHMARKS.md](BENCHMARKS.md): Reproducible benchmark methodology and measurement status (`pending_measurement`)
+
+## Core Subcommands
+- `config-check`: Validate resolved TOML/CLI config and output JSON
+- `warm`: Pre-warm clean detached sealed slots up to `pool.warm_target`
+- `acquire`: Claim an idle sealed slot (or cold-add if empty and under `max_slots`) onto `<branch_prefix><suffix>` with `(pid, start_time_utc_ms)` lease
+- `release`: Refuse dirty/unmerged trees; detach, re-seal, and recycle cleanly to `idle` (or remove with `--no-recycle`)
+- `status`: Report registered pool slots, seal validity, and lease owners as JSON
+- `reap`: Dry-run by default; evaluate stale locks with double-factor `(pid, start_time_utc_ms)` and protect `idle`, `infra`, protected branches, reparse points, dirty trees, unmerged branches, and unknown process probes
+- `audit-collisions`: Parallel scan of dirty and ahead sibling worktrees with optional clean-state TSV cache; `--strict` exits with code `2` on exact overlaps
+- `train-enqueue`: Enqueue `(branch, candidate_sha, expected_base_sha, exclusive_paths)` into `<common-dir>/<state_dir>/merge-queue.json`
+- `train-status`: Print FIFO queue JSON
+- `train-run`: Merge next queued job in an isolated integration slot, run optional `verify_command`, advance `target_ref` via compare-and-swap `git update-ref`, and abort/return conflicts cleanly (`allow_remote_push = false` by default)
+
+## Safety Invariants
+- Never delete `idle` or `infra` slots during dead-owner reaping
+- Treat `Unknown` OS process probes, symlinks, Windows reparse points (`0x400`), and hidden index flags fail-closed
+- Never perform cross-volume `git worktree move`; retry transient move locks using `move_retry_delays_ms`
+- Use atomic `create_new` tmp + flush + rename for seals, leases, caches, and queue files
+
+## Companion `wtforge` Ecosystem
+- `wtforge/win-ops-native`: Zero-popup Windows native process, volume, and reparse-safe filesystem primitives
+- `wtforge/cargo-wtcache`: Multi-session hardlink CAS and rustc build cache coordinator
+- `wtforge/agent-swarm`: Single-machine SQLite coordinator, no-self-review gates, and local merge train
+- `wtforge/swarm-ui`: Embeddable 2D real-time swimlane UI shell
