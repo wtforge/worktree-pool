@@ -7,7 +7,7 @@
 
 面向多 AI 编程代理（Claude Code、Codex、Cursor）并发协作的零依赖 Rust 工具：毫秒级 Git worktree 暖槽池、防 Windows PID 复用假活锁的安全回收器、跨工作树文件碰撞审计与零业务耦合本地 Merge-Train。
 
-- **仓库地址**：[https://github.com/wtforge/worktree-pool](https://github.com/wtforge/worktree-pool)（*完成 Clean-Room 脱敏审查前保持私有孵化状态*）
+- **仓库地址**：[https://github.com/wtforge/worktree-pool](https://github.com/wtforge/worktree-pool)（*已公开发布 `v0.1.0`*）
 - **来源**：提炼自 **一龙（Yilong Studio）** 的开源多代理 Git 工作树基础设施（by Elon Qian）
 - **许可协议**：`MIT OR Apache-2.0`
 - **所属套件**：**`wtforge`** 开源工程套件成员
