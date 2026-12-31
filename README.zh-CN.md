@@ -27,7 +27,10 @@
 
 ## 核心安全不变量
 
-- **双因子存活判定 `(pid, start_time_utc_ms)`**：Windows 通过 `OpenProcess` + `GetProcessTimes` + `GetExitCodeProcess`；Linux 读取 `/proc/<pid>/stat` + `/proc/stat`；macOS 使用 `ps -o etime=`。探测结果为 `Unknown` 时严格 fail-closed 保护。
+- **双因子存活判定 `(pid, start_time_utc_ms)`**：Windows 通过 `OpenProcess` + `GetProcessTimes` + `GetExitCodeProcess`；Linux 读取 `/proc/<pid>/stat` + `/proc/stat`；macOS 使用 `ps -o etime=`。探测结果为 `Unknown` 时严格 fail-closed 保护。活动持有者通过 `heartbeat` 按 `(pid, start_time_utc_ms)` 续租；双向死 PID 解锁（`unlock_dead_pid_merged`）默认关闭，开启后仍校验启动时间容差与已合入条件。
+- **全局有界工作树池**：`global_max_linked_worktrees`（默认 `12`，可通过 TOML 或 `--max-linked` 覆盖）限制关联工作树总数并排除 `infra_path_patterns` 匹配目录；超限时 `capacity-check --strict` 返回退出码 `2` 并输出 `WORKTREE_POOL_CAPACITY_REACHED`。同时提供共享池锁复核（`revalidate_under_pool_lock`）、待定目录保护（`pending_scope_dirs`）与非可弃忽略文件保留（`preserve_non_disposable_ignored`）。
+- **原子双树无损冷停放与跨槽还原**：`park` 使用临时 `GIT_INDEX_FILE` 与原子双树 `commit-tree` 捕获 `HEAD`、暂存区、工作区改动及未跟踪文件并锚定到 `parked_ref_prefix`（默认 `refs/wtforge-parked/`）。`evict-idle` 按 `idle_ttl_secs`（默认 `1200`）停放超龄空闲槽位，`restore` 支持还原至指定目录或任意空闲暖槽，`migrate-legacy-parked` 可为历史空 `snapshot_ref` 记录补齐锚点。
+- **Cone 模式稀疏检出瘦身**：`sparse-apply --dirs <a,b>`、`sparse-status` 与 `sparse-disable` 封装 `git sparse-checkout`（带路径穿越校验），按需瘦身大型关联工作树。
 - **严格槽位保护**：`idle` 暖槽、`infra` 槽位、命中 `infra_path_patterns` 的路径、受保护分支（`main`、`master` 或自定义列表）、符号链接 / Windows Reparse Point（`0x400`）、脏工作树、隐藏索引标记（`assume-unchanged` / `skip-worktree`）、活动 Git 操作标记（`index.lock`、`HEAD.lock`、`MERGE_HEAD`、`REBASE_HEAD`、`CHERRY_PICK_HEAD`、`rebase-apply`、`rebase-merge`）及未合并分支永不被误删或覆盖。
 - **原子写入与同卷移动**：封印、租约、干净缓存与合并队列均走 `create_new` 临时文件 + flush + rename；槽位移动拒绝跨卷路径，并对 Windows 瞬态文件锁执行有限退避重试。
 - **默认只读预览**：`reap` 默认 `dry_run_default = true`，需显式传 `--apply` 才执行解锁或回收。
@@ -41,10 +44,19 @@ cp worktree-pool.example.toml worktree-pool.toml
 # 编辑 worktree-pool.toml 中的 repo_root 与 pool_root（须位于同一卷/文件系统）
 
 worktree-pool config-check --config worktree-pool.toml
+worktree-pool capacity-check --config worktree-pool.toml --strict
 worktree-pool warm --config worktree-pool.toml
-worktree-pool acquire --config worktree-pool.toml --branch feature-1
+worktree-pool acquire --config worktree-pool.toml --branch feature-1 --pid <pid> --start-ms <ms>
+worktree-pool heartbeat --config worktree-pool.toml --slot /path/to/slot --pid <pid> --start-ms <ms> --lease-ttl 1800
 worktree-pool status --config worktree-pool.toml
 worktree-pool audit-collisions --config worktree-pool.toml --strict
+worktree-pool park --config worktree-pool.toml --slot /path/to/slot --session s1
+worktree-pool restore --config worktree-pool.toml --session s1 --dest /path/to/new-slot
+worktree-pool evict-idle --config worktree-pool.toml              # 只读 dry-run
+worktree-pool migrate-legacy-parked --config worktree-pool.toml   # 只读 dry-run
+worktree-pool sparse-apply --config worktree-pool.toml --slot /path/to/slot --dirs crates/core
+worktree-pool sparse-status --config worktree-pool.toml --slot /path/to/slot
+worktree-pool sparse-disable --config worktree-pool.toml --slot /path/to/slot
 worktree-pool reap --config worktree-pool.toml            # 只读 dry-run
 worktree-pool reap --config worktree-pool.toml --apply    # 回收符合安全条件的干净已合并槽位
 worktree-pool release --config worktree-pool.toml --slot /path/to/slot
@@ -64,7 +76,7 @@ worktree-pool train-run --config worktree-pool.toml
 
 ## 配置说明
 
-所有路径、分支前缀、锁命名空间、保留策略及验证命令均通过 TOML（`--config`）或 CLI 参数（`--repo`、`--pool-root` 等）注入。完整示例见 [worktree-pool.example.toml](worktree-pool.example.toml)（含 `[pool]`、`[reaper]`、`[collision]`、`[merge_train]` 分区）。
+所有路径、分支前缀、锁命名空间、保留策略及验证命令均通过 TOML（`--config`）或 CLI 参数（`--repo`、`--pool-root`、`--max-linked` 等）注入。`[pool]` 与 `[reaper]` 中的有界池与冷停放关键项包括 `global_max_linked_worktrees`、`parked_ref_prefix`（`refs/wtforge-parked/`）、`parked_records_subdir`、`pending_scope_dirs`、`disposable_ignored_roots`、`idle_ttl_secs`、`unlock_dead_pid_merged`、`revalidate_under_pool_lock` 与 `preserve_non_disposable_ignored`。完整示例见 [worktree-pool.example.toml](worktree-pool.example.toml)（含 `[pool]`、`[reaper]`、`[collision]`、`[merge_train]` 分区）。
 
 ## 常见问题
 

@@ -1,10 +1,16 @@
 //! Zero-dependency Git worktree warm-slot pool and PID-reuse-safe reaper.
 //! All paths, branch prefixes, and policies are injected via TOML or CLI.
 
+pub mod cold_park;
+pub mod cold_park_contract;
 pub mod collision;
+pub mod config;
 pub mod merge_train;
 pub mod reaper;
 pub mod slot_pool;
+pub mod sparse_profile;
+
+pub use config::{CollisionConfig, Config, MergeTrainConfig, PoolConfig, ReaperConfig};
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -25,340 +31,6 @@ pub const ACTIVE_GIT_MARKERS: &[&str] = &[
     "rebase-apply",
     "rebase-merge",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolConfig {
-    pub repo_root: PathBuf,
-    pub pool_root: PathBuf,
-    pub state_dir: String,
-    pub slot_prefix: String,
-    pub branch_prefix: String,
-    pub lock_namespace: String,
-    pub target_ref: String,
-    pub max_slots: usize,
-    pub warm_target: usize,
-    pub seal_max_age_secs: u64,
-    pub lock_timeout_ms: u64,
-    pub move_retry_delays_ms: Vec<u64>,
-    pub protected_branches: Vec<String>,
-    pub infra_path_patterns: Vec<String>,
-    pub preserve_local_paths: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReaperConfig {
-    pub start_time_tolerance_ms: u64,
-    pub dead_owner_grace_secs: u64,
-    pub idle_ttl_secs: u64,
-    pub require_merged_for_removal: bool,
-    pub dry_run_default: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollisionConfig {
-    pub max_workers: usize,
-    pub recent_commit_count: usize,
-    pub max_age_hours: u64,
-    pub clean_cache_ttl_secs: u64,
-    pub max_files_per_sibling: usize,
-    pub enable_clean_cache: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeTrainConfig {
-    pub target_ref: String,
-    pub strategy: String,
-    pub shared_tail_paths: Vec<String>,
-    pub verify_command: Vec<String>,
-    pub allow_remote_push: bool,
-    pub keep_integration_slot: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
-    pub pool: PoolConfig,
-    pub reaper: ReaperConfig,
-    pub collision: CollisionConfig,
-    pub merge_train: MergeTrainConfig,
-}
-
-impl Config {
-    pub fn default_with_roots(repo_root: PathBuf, pool_root: PathBuf) -> Self {
-        let s = |v: &str| v.to_string();
-        Self {
-            pool: PoolConfig {
-                repo_root,
-                pool_root,
-                state_dir: s(".worktree-pool"),
-                slot_prefix: s("slot-"),
-                branch_prefix: s("wt/"),
-                lock_namespace: s("worktree-pool"),
-                target_ref: s("refs/heads/main"),
-                max_slots: 16,
-                warm_target: 2,
-                seal_max_age_secs: 86_400,
-                lock_timeout_ms: 5_000,
-                move_retry_delays_ms: vec![150, 300, 500, 800],
-                protected_branches: vec![s("main"), s("master")],
-                infra_path_patterns: Vec::new(),
-                preserve_local_paths: vec![s(".env"), s(".env.local")],
-            },
-            reaper: ReaperConfig {
-                start_time_tolerance_ms: 2_000,
-                dead_owner_grace_secs: 30,
-                idle_ttl_secs: 0,
-                require_merged_for_removal: true,
-                dry_run_default: true,
-            },
-            collision: CollisionConfig {
-                max_workers: 8,
-                recent_commit_count: 10,
-                max_age_hours: 72,
-                clean_cache_ttl_secs: 600,
-                max_files_per_sibling: 200,
-                enable_clean_cache: true,
-            },
-            merge_train: MergeTrainConfig {
-                target_ref: s("refs/heads/main"),
-                strategy: s("no-ff"),
-                shared_tail_paths: Vec::new(),
-                verify_command: Vec::new(),
-                allow_remote_push: false,
-                keep_integration_slot: true,
-            },
-        }
-    }
-
-    pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Self::from_toml_str(&raw)
-    }
-
-    pub fn from_toml_str(input: &str) -> Result<Self, String> {
-        let (mut cfg, mut sec) = (Self::default_with_roots(PathBuf::new(), PathBuf::new()), "");
-        for (i, raw) in input.lines().enumerate() {
-            let line = strip_comment(raw).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(h) = line
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .map(str::trim)
-            {
-                if matches!(h, "pool" | "reaper" | "collision" | "merge_train") {
-                    sec = h;
-                    continue;
-                }
-                return Err(format!("line {}: unknown section [{h}]", i + 1));
-            }
-            let (k, v) = line
-                .split_once('=')
-                .ok_or_else(|| format!("line {}: expected k = v", i + 1))?;
-            apply_kv(&mut cfg, sec, k.trim(), v.trim())
-                .map_err(|e| format!("line {} ([{sec}].{}): {e}", i + 1, k.trim()))?;
-        }
-        cfg.pool.target_ref = normalize_target_ref(&cfg.pool.target_ref);
-        cfg.merge_train.target_ref = normalize_target_ref(&cfg.merge_train.target_ref);
-        Ok(cfg)
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        let p = &self.pool;
-        if p.repo_root.as_os_str().is_empty() || p.pool_root.as_os_str().is_empty() {
-            return Err("pool.repo_root and pool.pool_root must be configured".into());
-        }
-        if p.state_dir.trim().is_empty()
-            || p.state_dir.contains(['/', '\\'])
-            || matches!(p.state_dir.as_str(), "." | "..")
-        {
-            return Err("pool.state_dir must be a single directory name".into());
-        }
-        if p.slot_prefix.trim().is_empty() || p.branch_prefix.trim().is_empty() {
-            return Err("pool.slot_prefix and pool.branch_prefix must be non-empty".into());
-        }
-        if p.lock_namespace.trim().is_empty() || p.lock_namespace.contains([':', '/', '\\']) {
-            return Err("pool.lock_namespace must be non-empty and free of :/\\".into());
-        }
-        if p.max_slots == 0 || p.warm_target > p.max_slots {
-            return Err("require 1 <= max_slots and warm_target <= max_slots".into());
-        }
-        if !matches!(
-            self.merge_train.strategy.as_str(),
-            "no-ff" | "ff-only" | "squash"
-        ) {
-            return Err("merge_train.strategy must be no-ff, ff-only, or squash".into());
-        }
-        Ok(())
-    }
-
-    pub fn to_json(&self) -> String {
-        let (p, r, c, m) = (&self.pool, &self.reaper, &self.collision, &self.merge_train);
-        let d: Vec<String> = p.move_retry_delays_ms.iter().map(u64::to_string).collect();
-        let (j, a) = (json_escape, json_str_array);
-        format!(
-            concat!(
-                "{{\"pool\":{{\"repo_root\":\"{}\",\"pool_root\":\"{}\",\"state_dir\":\"{}\",\"slot_prefix\":\"{}\",\"branch_prefix\":\"{}\",\"lock_namespace\":\"{}\",\"target_ref\":\"{}\",\"max_slots\":{},\"warm_target\":{},\"seal_max_age_secs\":{},\"lock_timeout_ms\":{},\"move_retry_delays_ms\":[{}],\"protected_branches\":{},\"infra_path_patterns\":{},\"preserve_local_paths\":{}}},",
-                "\"reaper\":{{\"start_time_tolerance_ms\":{},\"dead_owner_grace_secs\":{},\"idle_ttl_secs\":{},\"require_merged_for_removal\":{},\"dry_run_default\":{}}},",
-                "\"collision\":{{\"max_workers\":{},\"recent_commit_count\":{},\"max_age_hours\":{},\"clean_cache_ttl_secs\":{},\"max_files_per_sibling\":{},\"enable_clean_cache\":{}}},",
-                "\"merge_train\":{{\"target_ref\":\"{}\",\"strategy\":\"{}\",\"shared_tail_paths\":{},\"verify_command\":{},\"allow_remote_push\":{},\"keep_integration_slot\":{}}}}}"
-            ),
-            j(&normalize_slash(&p.repo_root)), j(&normalize_slash(&p.pool_root)),
-            j(&p.state_dir), j(&p.slot_prefix), j(&p.branch_prefix), j(&p.lock_namespace),
-            j(&p.target_ref), p.max_slots, p.warm_target, p.seal_max_age_secs, p.lock_timeout_ms,
-            d.join(","), a(&p.protected_branches), a(&p.infra_path_patterns), a(&p.preserve_local_paths),
-            r.start_time_tolerance_ms, r.dead_owner_grace_secs, r.idle_ttl_secs,
-            r.require_merged_for_removal, r.dry_run_default, c.max_workers, c.recent_commit_count,
-            c.max_age_hours, c.clean_cache_ttl_secs, c.max_files_per_sibling, c.enable_clean_cache,
-            j(&m.target_ref), j(&m.strategy), a(&m.shared_tail_paths), a(&m.verify_command),
-            m.allow_remote_push, m.keep_integration_slot,
-        )
-    }
-}
-
-#[derive(Default)]
-struct Quote {
-    dbl: bool,
-    sgl: bool,
-    esc: bool,
-}
-impl Quote {
-    fn step(&mut self, c: char) -> bool {
-        if self.esc {
-            self.esc = false;
-            return true;
-        }
-        if self.dbl {
-            self.esc = c == '\\';
-            self.dbl = c != '"';
-            return true;
-        }
-        if self.sgl {
-            self.sgl = c != '\'';
-            return true;
-        }
-        (self.dbl, self.sgl) = (c == '"', c == '\'');
-        false
-    }
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut q = Quote::default();
-    line.char_indices()
-        .find(|&(_, c)| !q.step(c) && c == '#')
-        .map_or(line, |(i, _)| &line[..i])
-}
-
-fn parse_str(v: &str) -> Result<String, String> {
-    if let Some(s) = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Ok(s.into());
-    }
-    let inner = v
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or("expected string")?;
-    let (mut out, mut it) = (String::with_capacity(inner.len()), inner.chars());
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        out.push(match it.next() {
-            Some('\\') => '\\',
-            Some('"') => '"',
-            Some('n') => '\n',
-            Some('r') => '\r',
-            Some('t') => '\t',
-            Some(o) => return Err(format!("bad escape \\{o}")),
-            None => return Err("trailing \\".into()),
-        });
-    }
-    Ok(out)
-}
-
-fn parse_bool(v: &str) -> Result<bool, String> {
-    match v {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err("expected bool".into()),
-    }
-}
-
-fn parse_u64(v: &str) -> Result<u64, String> {
-    v.replace('_', "")
-        .parse()
-        .map_err(|_| format!("invalid int '{v}'"))
-}
-
-fn parse_arr<T>(v: &str, f: fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
-    let inner = v
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or("expected array")?;
-    let (mut out, mut st, mut q) = (Vec::new(), 0usize, Quote::default());
-    for (i, c) in inner.char_indices() {
-        if !q.step(c) && c == ',' {
-            let p = inner[st..i].trim();
-            if !p.is_empty() {
-                out.push(f(p)?);
-            }
-            st = i + 1;
-        }
-    }
-    if q.dbl || q.sgl {
-        return Err("unterminated quote".into());
-    }
-    let tail = inner[st..].trim();
-    if !tail.is_empty() {
-        out.push(f(tail)?);
-    }
-    Ok(out)
-}
-
-fn apply_kv(cfg: &mut Config, sec: &str, k: &str, v: &str) -> Result<(), String> {
-    let (p, r, c, m) = (
-        &mut cfg.pool,
-        &mut cfg.reaper,
-        &mut cfg.collision,
-        &mut cfg.merge_train,
-    );
-    match (sec, k) {
-        ("pool", "repo_root") => p.repo_root = PathBuf::from(parse_str(v)?),
-        ("pool", "pool_root") => p.pool_root = PathBuf::from(parse_str(v)?),
-        ("pool", "state_dir") => p.state_dir = parse_str(v)?,
-        ("pool", "slot_prefix") => p.slot_prefix = parse_str(v)?,
-        ("pool", "branch_prefix") => p.branch_prefix = parse_str(v)?,
-        ("pool", "lock_namespace") => p.lock_namespace = parse_str(v)?,
-        ("pool", "target_ref") => p.target_ref = parse_str(v)?,
-        ("pool", "max_slots") => p.max_slots = parse_u64(v)? as usize,
-        ("pool", "warm_target") => p.warm_target = parse_u64(v)? as usize,
-        ("pool", "seal_max_age_secs") => p.seal_max_age_secs = parse_u64(v)?,
-        ("pool", "lock_timeout_ms") => p.lock_timeout_ms = parse_u64(v)?,
-        ("pool", "move_retry_delays_ms") => p.move_retry_delays_ms = parse_arr(v, parse_u64)?,
-        ("pool", "protected_branches") => p.protected_branches = parse_arr(v, parse_str)?,
-        ("pool", "infra_path_patterns") => p.infra_path_patterns = parse_arr(v, parse_str)?,
-        ("pool", "preserve_local_paths") => p.preserve_local_paths = parse_arr(v, parse_str)?,
-        ("reaper", "start_time_tolerance_ms") => r.start_time_tolerance_ms = parse_u64(v)?,
-        ("reaper", "dead_owner_grace_secs") => r.dead_owner_grace_secs = parse_u64(v)?,
-        ("reaper", "idle_ttl_secs") => r.idle_ttl_secs = parse_u64(v)?,
-        ("reaper", "require_merged_for_removal") => r.require_merged_for_removal = parse_bool(v)?,
-        ("reaper", "dry_run_default") => r.dry_run_default = parse_bool(v)?,
-        ("collision", "max_workers") => c.max_workers = parse_u64(v)? as usize,
-        ("collision", "recent_commit_count") => c.recent_commit_count = parse_u64(v)? as usize,
-        ("collision", "max_age_hours") => c.max_age_hours = parse_u64(v)?,
-        ("collision", "clean_cache_ttl_secs") => c.clean_cache_ttl_secs = parse_u64(v)?,
-        ("collision", "max_files_per_sibling") => c.max_files_per_sibling = parse_u64(v)? as usize,
-        ("collision", "enable_clean_cache") => c.enable_clean_cache = parse_bool(v)?,
-        ("merge_train", "target_ref") => m.target_ref = parse_str(v)?,
-        ("merge_train", "strategy") => m.strategy = parse_str(v)?,
-        ("merge_train", "shared_tail_paths") => m.shared_tail_paths = parse_arr(v, parse_str)?,
-        ("merge_train", "verify_command") => m.verify_command = parse_arr(v, parse_str)?,
-        ("merge_train", "allow_remote_push") => m.allow_remote_push = parse_bool(v)?,
-        ("merge_train", "keep_integration_slot") => m.keep_integration_slot = parse_bool(v)?,
-        _ => return Err("unknown config key".into()),
-    }
-    Ok(())
-}
 
 pub fn parse_kv_map(text: &str) -> HashMap<String, String> {
     text.lines()
@@ -397,6 +69,7 @@ pub fn json_str_array(items: &[String]) -> String {
 pub fn normalize_slash(path: &Path) -> String {
     normalize_slash_str(&path.to_string_lossy())
 }
+
 pub fn normalize_slash_str(raw: &str) -> String {
     let r = raw.trim().replace('\\', "/");
     let s = r.strip_prefix("//?/").unwrap_or(&r);
@@ -414,9 +87,11 @@ pub fn normalize_slash_str(raw: &str) -> String {
         t.into()
     }
 }
+
 pub fn norm_cmp(path: &Path) -> String {
     norm_str_cmp(&path.to_string_lossy())
 }
+
 pub fn norm_str_cmp(raw: &str) -> String {
     let s = normalize_slash_str(raw);
     if cfg!(windows) {
@@ -498,21 +173,25 @@ pub fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
 pub fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
+
 pub fn unix_now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())
 }
+
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3)
     })
 }
+
 pub fn file_fingerprint(path: &Path) -> (u64, u128) {
     let Ok(m) = fs::metadata(path) else {
         return (0, 0);
@@ -525,9 +204,11 @@ pub fn file_fingerprint(path: &Path) -> (u64, u128) {
             .map_or(0, |d| d.as_nanos()),
     )
 }
+
 pub fn is_valid_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
 pub fn is_valid_branch_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('/')
@@ -542,6 +223,7 @@ pub fn is_valid_branch_name(name: &str) -> bool {
                 || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         })
 }
+
 pub fn matches_infra_pattern(path: &Path, patterns: &[String]) -> bool {
     let norm = norm_cmp(path);
     patterns.iter().any(|p| {
@@ -571,6 +253,7 @@ pub fn run_git(cwd: &Path, args: &[&str]) -> GitOutput {
         },
     }
 }
+
 pub fn run_git_owned(cwd: &Path, args: &[String]) -> GitOutput {
     run_git(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>())
 }
@@ -590,6 +273,7 @@ fn canon(p: &Path) -> PathBuf {
         })
         .unwrap_or_else(|_| p.to_path_buf())
 }
+
 pub fn resolve_worktree_admin(wt: &Path) -> Result<WorktreeAdmin, String> {
     let dot_git = wt.join(".git");
     if !is_plain_path(&dot_git, false) {
@@ -626,6 +310,7 @@ pub fn resolve_worktree_admin(wt: &Path) -> Result<WorktreeAdmin, String> {
         common_dir,
     })
 }
+
 pub fn resolve_common_dir(repo: &Path) -> Result<PathBuf, String> {
     let dg = repo.join(".git");
     if is_plain_path(&dg, true) {
@@ -633,6 +318,7 @@ pub fn resolve_common_dir(repo: &Path) -> Result<PathBuf, String> {
     }
     Ok(resolve_worktree_admin(repo)?.common_dir)
 }
+
 pub fn normalize_target_ref(raw: &str) -> String {
     let t = raw.trim();
     if t.starts_with("refs/") {
@@ -643,12 +329,14 @@ pub fn normalize_target_ref(raw: &str) -> String {
         format!("refs/heads/{t}")
     }
 }
+
 pub fn short_branch_name(target_ref: &str) -> String {
     target_ref
         .strip_prefix("refs/heads/")
         .unwrap_or(target_ref)
         .into()
 }
+
 pub fn parse_packed_refs(content: &str, refname: &str) -> Option<String> {
     content.lines().find_map(|line| {
         let mut p = line.split_whitespace();
@@ -657,6 +345,7 @@ pub fn parse_packed_refs(content: &str, refname: &str) -> Option<String> {
             .then(|| sha.to_ascii_lowercase())
     })
 }
+
 pub fn resolve_ref(common: &Path, refname: &str) -> Option<String> {
     let loose = refname
         .split('/')
@@ -680,6 +369,7 @@ pub fn resolve_ref(common: &Path, refname: &str) -> Option<String> {
         refname,
     )
 }
+
 pub fn resolve_head_sha(gd: &Path, common: &Path) -> Option<(String, bool)> {
     let raw = fs::read_to_string(gd.join("HEAD")).ok()?;
     let t = raw.trim();
@@ -690,12 +380,14 @@ pub fn resolve_head_sha(gd: &Path, common: &Path) -> Option<(String, bool)> {
         .and_then(|r| resolve_ref(common, r.trim()))
         .map(|s| (s, false))
 }
+
 pub fn read_locked_reason(gd: &Path) -> Option<String> {
     fs::read_to_string(gd.join("locked"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
+
 pub fn is_ancestor(repo: &Path, anc: &str, desc: &str) -> Result<bool, String> {
     match run_git(repo, &["merge-base", "--is-ancestor", anc, desc]).code {
         0 => Ok(true),
@@ -769,31 +461,33 @@ pub fn inspect_worktree_dirty(wt: &Path, gd: &Path) -> Result<DirtyReport, Strin
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_toml_config_without_hardcoded_defaults() {
-        let doc = "# sample\n[pool]\nrepo_root = '/tmp/r'\npool_root = '/tmp/p'\nbranch_prefix = \"agent/\"\nslot_prefix = \"warm-\"\ntarget_ref = \"develop\"\nmax_slots = 8\nwarm_target = 3\nmove_retry_delays_ms = [50, 100]\n[reaper]\nstart_time_tolerance_ms = 1500\ndry_run_default = false\n[collision]\nenable_clean_cache = false\n[merge_train]\nstrategy = \"ff-only\"\nverify_command = [\"cargo\", \"check\"]\n";
-        let cfg = Config::from_toml_str(doc).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.pool.branch_prefix, "agent/");
-        assert_eq!(cfg.pool.target_ref, "refs/heads/develop");
-        assert_eq!(cfg.pool.max_slots, 8);
-        assert_eq!(cfg.pool.move_retry_delays_ms, vec![50, 100]);
-        assert!(!cfg.reaper.dry_run_default);
-        assert!(!cfg.collision.enable_clean_cache);
-        assert_eq!(cfg.merge_train.strategy, "ff-only");
-        assert_eq!(cfg.merge_train.verify_command.len(), 2);
+/// Lists ignored entries (`!! `) using `--untracked-files=all --ignored=matching`
+/// so callers can protect non-disposable ignored data without parent-dir false positives.
+pub fn inspect_worktree_ignored_files(wt: &Path) -> Result<Vec<String>, String> {
+    let st = run_git(
+        wt,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+    );
+    if st.code != 0 {
+        return Err(format!("ignored status failed: {}", st.stderr.trim()));
     }
-
-    #[test]
-    fn validates_branch_and_sha_rules() {
-        assert!(is_valid_branch_name("wt/feature-1"));
-        assert!(!is_valid_branch_name("wt/../bad"));
-        assert!(!is_valid_branch_name("wt/bad.lock"));
-        assert!(is_valid_sha("0123456789abcdef0123456789abcdef01234567"));
-        assert!(!is_valid_sha("short"));
-    }
+    Ok(st
+        .stdout
+        .split('\0')
+        .filter_map(|e| e.strip_prefix("!! "))
+        .filter(|p| !p.is_empty())
+        .map(normalize_slash_str)
+        .collect())
 }

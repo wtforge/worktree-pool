@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "bounded_cap.rs"]
+pub mod bounded_cap;
+pub use bounded_cap::{check_global_capacity, enforce_global_capacity, heartbeat_slot};
+
 pub const SEAL_SCHEMA: &str = "worktree_pool.seal.v1";
 static SLOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -365,6 +369,9 @@ pub fn warm_pool(cfg: &Config) -> Result<WarmReport, String> {
         .collect();
     let (mut total, mut created) = (existing.len(), 0usize);
     while idle.len() < cfg.pool.warm_target && total < cfg.pool.max_slots {
+        if bounded_cap::check_global_capacity(cfg, &common).exceeded {
+            break;
+        }
         let slot = generate_slot_path(&cfg.pool.pool_root, &cfg.pool.slot_prefix);
         let out = run_git(
             &cfg.pool.repo_root,
@@ -434,6 +441,9 @@ pub fn acquire_slot(
     start_ms: u64,
 ) -> Result<AcquireReport, String> {
     cfg.validate()?;
+    if pid == 0 || start_ms == 0 {
+        return Err("invalid_owner_identity".into());
+    }
     let branch = if branch_suffix.starts_with(&cfg.pool.branch_prefix) {
         branch_suffix.into()
     } else {
@@ -467,6 +477,7 @@ pub fn acquire_slot(
         }
         (final_p, true)
     } else {
+        bounded_cap::enforce_global_capacity(cfg, &common)?;
         if existing.len() >= cfg.pool.max_slots {
             return Err("pool_capacity_reached".into());
         }
@@ -550,8 +561,20 @@ pub fn release_slot(cfg: &Config, slot: &Path, recycle: bool) -> Result<ReleaseR
         return Err("slot_not_plain_directory".into());
     }
     let admin = resolve_worktree_admin(slot)?;
+    let _lock = acquire_pool_lock(cfg, &admin.common_dir)?;
+    release_slot_unlocked(cfg, slot, recycle)
+}
+
+pub(crate) fn release_slot_unlocked(
+    cfg: &Config,
+    slot: &Path,
+    recycle: bool,
+) -> Result<ReleaseReport, String> {
+    if !is_plain_path(slot, true) {
+        return Err("slot_not_plain_directory".into());
+    }
+    let admin = resolve_worktree_admin(slot)?;
     let common = admin.common_dir.clone();
-    let _lock = acquire_pool_lock(cfg, &common)?;
     if inspect_worktree_dirty(slot, &admin.wt_gitdir)?.dirty {
         return Err("slot_is_dirty_refusing_release".into());
     }
@@ -624,6 +647,68 @@ pub fn release_slot(cfg: &Config, slot: &Path, recycle: bool) -> Result<ReleaseR
         recycled_to_idle: recycle,
         head_sha: target_sha,
     })
+}
+
+pub(crate) fn apply_reap_decision(
+    cfg: &Config,
+    common_dir: &Path,
+    wt_gitdir: &Path,
+    slot_path: &Path,
+    target_sha: &str,
+    probe: &dyn crate::reaper::ProcessProbe,
+    decision: &mut crate::reaper::ReapDecision,
+    owner_status: &mut Option<String>,
+) -> bool {
+    use crate::reaper::{evaluate_candidate, ReapDecision};
+    let mut lock_guard = None;
+    if cfg.reaper.revalidate_under_pool_lock {
+        let Ok(g) = acquire_pool_lock(cfg, common_dir) else {
+            *decision = ReapDecision::KeepProtected("pool_lock_timeout".into());
+            *owner_status = Some("skipped".into());
+            return false;
+        };
+        let Ok(fp) = bounded_cap::collect_pending_worktrees(cfg, common_dir) else {
+            *decision = ReapDecision::KeepProtected("pending_scope_recheck_failed".into());
+            return false;
+        };
+        let ts = unix_now_ms();
+        let Some(fc) = bounded_cap::build_reap_candidate(
+            cfg, common_dir, wt_gitdir, target_sha, &fp, probe, ts,
+        ) else {
+            return false;
+        };
+        (*decision, *owner_status) = evaluate_candidate(cfg, &fc, probe, ts);
+        if !matches!(
+            decision,
+            ReapDecision::UnlockStaleLock(_) | ReapDecision::RecycleToIdle(_)
+        ) {
+            return false;
+        }
+        lock_guard = Some(g);
+    }
+    let applied = match decision {
+        ReapDecision::UnlockStaleLock(_) => {
+            let lock_file = wt_gitdir.join("locked");
+            let saved = fs::read(&lock_file).ok();
+            let _ = fs::remove_file(&lock_file);
+            let lp = LeaseRecord::lease_path(wt_gitdir, &cfg.pool.lock_namespace);
+            if lp.exists() && fs::remove_file(&lp).is_err() {
+                if let Some(orig) = saved {
+                    let _ = atomic_write_bytes(&lock_file, &orig);
+                }
+                false
+            } else {
+                true
+            }
+        }
+        ReapDecision::RecycleToIdle(_) if lock_guard.is_some() => {
+            release_slot_unlocked(cfg, slot_path, true).is_ok()
+        }
+        ReapDecision::RecycleToIdle(_) => release_slot(cfg, slot_path, true).is_ok(),
+        _ => false,
+    };
+    drop(lock_guard);
+    applied
 }
 
 pub fn pool_status_json(cfg: &Config) -> Result<String, String> {

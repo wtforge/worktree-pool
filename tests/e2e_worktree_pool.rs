@@ -35,6 +35,12 @@ impl TempRepo {
             0
         );
         assert_eq!(run_git(&repo, &["config", "user.name", "E2E"]).code, 0);
+        assert_eq!(
+            run_git(&repo, &["config", "core.autocrlf", "false"]).code,
+            0
+        );
+        fs::create_dir_all(repo.join("sub")).expect("create sub");
+        fs::write(repo.join("sub/item.txt"), "sub\n").expect("write sub item");
         fs::write(repo.join("shared.txt"), "line1\n").expect("write seed");
         fs::write(repo.join("alpha.txt"), "alpha\n").expect("write alpha");
         assert_eq!(run_git(&repo, &["add", "."]).code, 0);
@@ -465,4 +471,209 @@ fn clean_room_zero_leak_and_geo_seven_piece_kit() {
             );
         }
     }
+}
+
+fn run_cli(bin: &str, args: &[&str]) -> std::process::Output {
+    Command::new(bin).args(args).output().expect("run cli")
+}
+
+#[test]
+fn cli_cold_park_restore_heartbeat_capacity_and_migration_e2e() {
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let example = Config::load_from_file(&crate_root.join("worktree-pool.example.toml"))
+        .expect("parse example toml");
+    assert_eq!(example.pool.global_max_linked_worktrees, 12);
+    assert_eq!(example.pool.parked_ref_prefix, "refs/wtforge-parked/");
+    assert_eq!(example.reaper.idle_ttl_secs, 1200);
+
+    let fx = TempRepo::new("cli-bw06");
+    let bin = env!("CARGO_BIN_EXE_worktree-pool");
+    let repo_s = fx.repo.to_string_lossy().into_owned();
+    let pool_s = fx.pool.to_string_lossy().into_owned();
+    let cfg_path = fx.base.join("cfg.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[pool]\nrepo_root = \"{}\"\npool_root = \"{}\"\nwarm_target = 1\nmax_slots = 4\nglobal_max_linked_worktrees = 12\nparked_ref_prefix = \"refs/wtforge-parked/\"\n",
+            repo_s.replace('\\', "/"),
+            pool_s.replace('\\', "/"),
+        ),
+    )
+    .expect("write cfg");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+
+    let warm = run_cli(bin, &["warm", "--config", &cfg_s]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    let acq = run_cli(
+        bin,
+        &[
+            "acquire",
+            "--config",
+            &cfg_s,
+            "--branch",
+            "cli-s1",
+            "--pid",
+            "4444",
+            "--start-ms",
+            "100000",
+        ],
+    );
+    assert_eq!(acq.status.code(), Some(0));
+    let acq_out = String::from_utf8_lossy(&acq.stdout);
+    let slot_path = acq_out
+        .split("\"slot_path\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("slot_path")
+        .to_string();
+
+    let hb_bad = run_cli(
+        bin,
+        &[
+            "heartbeat",
+            "--config",
+            &cfg_s,
+            "--slot",
+            &slot_path,
+            "--pid",
+            "9999",
+            "--start-ms",
+            "100000",
+        ],
+    );
+    assert_ne!(hb_bad.status.code(), Some(0));
+    let hb_ok = run_cli(
+        bin,
+        &[
+            "heartbeat",
+            "--config",
+            &cfg_s,
+            "--slot",
+            &slot_path,
+            "--pid",
+            "4444",
+            "--start-ms",
+            "100500",
+            "--lease-ttl",
+            "1800",
+        ],
+    );
+    assert_eq!(hb_ok.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&hb_ok.stdout).contains("\"lease_ttl_secs\":1800"));
+
+    let cap = run_cli(
+        bin,
+        &[
+            "capacity-check",
+            "--config",
+            &cfg_s,
+            "--max-linked",
+            "1",
+            "--strict",
+        ],
+    );
+    assert_eq!(cap.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cap.stdout).contains("WORKTREE_POOL_CAPACITY_REACHED"));
+
+    fs::write(Path::new(&slot_path).join("alpha.txt"), "cli-dirty\n").expect("dirty edit");
+    let park = run_cli(
+        bin,
+        &[
+            "park",
+            "--config",
+            &cfg_s,
+            "--slot",
+            &slot_path,
+            "--session",
+            "cli-s1",
+        ],
+    );
+    assert_eq!(park.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&park.stdout).contains("refs/wtforge-parked/"));
+
+    let restore_dir = fx.base.join("cli-restored");
+    let restore_s = restore_dir.to_string_lossy().into_owned();
+    let res = run_cli(
+        bin,
+        &[
+            "restore",
+            "--config",
+            &cfg_s,
+            "--session",
+            "cli-s1",
+            "--dest",
+            &restore_s,
+            "--pid",
+            "5555",
+            "--start-ms",
+            "200000",
+        ],
+    );
+    assert_eq!(res.status.code(), Some(0));
+    let res_out = String::from_utf8_lossy(&res.stdout);
+    assert!(res_out.contains("\"restored_dirty\":true") && res_out.contains("\"cross_slot\":true"));
+    assert_eq!(
+        fs::read_to_string(restore_dir.join("alpha.txt")).expect("read restored"),
+        "cli-dirty\n"
+    );
+
+    let common = resolve_common_dir(&fx.repo).expect("common");
+    let head = resolve_ref(&common, "refs/heads/main").expect("head");
+    let pdir = common.join(".worktree-pool").join("parked-sessions");
+    fs::create_dir_all(&pdir).expect("pdir");
+    fs::write(
+        pdir.join("legacy.v1"),
+        format!("schema=worktree_pool.parked_slot.v1\nsession_id=leg-cli\nbranch=wt/leg\nhead_sha={head}\nstate=warm_parked\ndirty_hint=false\nsnapshot_ref=\n"),
+    )
+    .expect("write legacy");
+    let mig_dry = run_cli(
+        bin,
+        &["migrate-legacy-parked", "--config", &cfg_s, "--dry-run"],
+    );
+    assert_eq!(mig_dry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&mig_dry.stdout).contains("\"migrated\":1"));
+    let mig_live = run_cli(
+        bin,
+        &["migrate-legacy-parked", "--config", &cfg_s, "--apply"],
+    );
+    assert_eq!(mig_live.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&mig_live.stdout).contains("refs/wtforge-parked/"));
+
+    let ev = run_cli(bin, &["evict-idle", "--config", &cfg_s, "--dry-run"]);
+    assert_eq!(ev.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ev.stdout).contains("\"dry_run\":true"));
+
+    let sp_on = run_cli(
+        bin,
+        &[
+            "sparse-apply",
+            "--config",
+            &cfg_s,
+            "--slot",
+            &restore_s,
+            "--dirs",
+            "sub",
+        ],
+    );
+    assert_eq!(sp_on.status.code(), Some(0));
+    assert!(restore_dir.join("sub/item.txt").is_file());
+    let sp_stat_on = run_cli(
+        bin,
+        &["sparse-status", "--config", &cfg_s, "--slot", &restore_s],
+    );
+    assert_eq!(sp_stat_on.status.code(), Some(0));
+    let sp_stat_on_out = String::from_utf8_lossy(&sp_stat_on.stdout);
+    assert!(sp_stat_on_out.contains("\"enabled\":true") && sp_stat_on_out.contains("\"sub\""));
+    let sp_off = run_cli(
+        bin,
+        &["sparse-disable", "--config", &cfg_s, "--slot", &restore_s],
+    );
+    assert_eq!(sp_off.status.code(), Some(0));
+    let sp_stat_off = run_cli(
+        bin,
+        &["sparse-status", "--config", &cfg_s, "--slot", &restore_s],
+    );
+    assert_eq!(sp_stat_off.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sp_stat_off.stdout).contains("\"enabled\":false"));
 }

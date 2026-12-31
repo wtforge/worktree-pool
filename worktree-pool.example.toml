@@ -10,6 +10,7 @@ branch_prefix = "wt/"
 lock_namespace = "worktree-pool"
 target_ref = "refs/heads/main"
 max_slots = 16
+global_max_linked_worktrees = 12
 warm_target = 2
 seal_max_age_secs = 86400
 lock_timeout_ms = 5000
@@ -17,13 +18,27 @@ move_retry_delays_ms = [150, 300, 500, 800]
 protected_branches = ["main", "master"]
 infra_path_patterns = []
 preserve_local_paths = [".env", ".env.local"]
+parked_ref_prefix = "refs/wtforge-parked/"
+parked_records_subdir = "parked-sessions"
+pending_scope_dirs = []
+protected_markers = [".keep-local"]
+disposable_ignored_roots = [".cache/"]
 
 [reaper]
 start_time_tolerance_ms = 2000
 dead_owner_grace_secs = 30
-idle_ttl_secs = 0
+idle_ttl_secs = 1200
 require_merged_for_removal = true
 dry_run_default = true
+unlock_dead_pid_merged = false
+dead_pid_start_time_slack_ms = 600000
+locked_dead_pid_ttl_secs = 21600
+reclaimable_lock_prefixes = []
+protected_lock_prefixes = []
+completed_admin_files = []
+terminal_intent_states = ["merged", "conflict_returned", "gate_failed", "cancelled"]
+revalidate_under_pool_lock = true
+preserve_non_disposable_ignored = true
 
 [collision]
 max_workers = 8

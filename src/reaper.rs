@@ -2,11 +2,10 @@
 //! Protects `idle`, `infra`, protected branches, reparse points, dirty trees,
 //! unmerged branches, active Git ops, and unknown process probes (fail-closed).
 
-use crate::slot_pool::{self, SlotState};
+use crate::slot_pool::{self, bounded_cap, SlotState};
 use crate::{
-    atomic_write_bytes, inspect_worktree_dirty, is_ancestor, is_plain_path, json_escape,
-    matches_infra_pattern, normalize_slash, parse_kv_map, read_locked_reason, resolve_common_dir,
-    resolve_head_sha, resolve_ref, unix_now_ms, Config,
+    atomic_write_bytes, is_plain_path, json_escape, matches_infra_pattern, normalize_slash,
+    parse_kv_map, resolve_common_dir, resolve_ref, unix_now_ms, Config,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -251,6 +250,13 @@ pub struct ReapCandidate {
     pub active_git_marker: Option<String>,
     pub merged_into_target: bool,
     pub lease: Option<LeaseRecord>,
+    pub locked_reason: String,
+    pub reserved_reason: Option<String>,
+    pub protected_marker: Option<String>,
+    pub ignored_block: Option<String>,
+    pub admin_allowed: bool,
+    pub last_activity_utc_ms: Option<u64>,
+    pub dead_pid_fallback_ok: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +265,7 @@ pub enum ReapDecision {
     QuarantineDirty(String),
     QuarantineUnmerged(String),
     UnlockStaleLock(String),
+    ColdParkIdle(String),
     RecycleToIdle(String),
 }
 
@@ -269,6 +276,7 @@ impl ReapDecision {
             Self::QuarantineDirty(_) => "quarantine_dirty",
             Self::QuarantineUnmerged(_) => "quarantine_unmerged",
             Self::UnlockStaleLock(_) => "unlock_stale_lock",
+            Self::ColdParkIdle(_) => "cold_park_idle",
             Self::RecycleToIdle(_) => "recycle_to_idle",
         }
     }
@@ -278,6 +286,7 @@ impl ReapDecision {
             | Self::QuarantineDirty(r)
             | Self::QuarantineUnmerged(r)
             | Self::UnlockStaleLock(r)
+            | Self::ColdParkIdle(r)
             | Self::RecycleToIdle(r) => r,
         }
     }
@@ -302,6 +311,12 @@ pub fn evaluate_candidate(
     if cand.is_symlink_or_reparse {
         return keep("symlink_or_reparse_point_detected", None);
     }
+    if let Some(reason) = &cand.reserved_reason {
+        return keep(reason, None);
+    }
+    if let Some(marker) = &cand.protected_marker {
+        return keep(marker, None);
+    }
     if cfg
         .pool
         .protected_branches
@@ -310,7 +325,39 @@ pub fn evaluate_candidate(
     {
         return keep("branch_is_protected", None);
     }
+    if !cand.admin_allowed {
+        return keep("protected_admin", None);
+    }
+    if let Some(ign) = &cand.ignored_block {
+        return keep(ign, None);
+    }
     let Some(lease) = &cand.lease else {
+        if let Some(tag) = &cand.dead_pid_fallback_ok {
+            if let Some(m) = &cand.active_git_marker {
+                return (
+                    ReapDecision::QuarantineDirty(format!("active_git_operation:{m}")),
+                    Some(tag.clone()),
+                );
+            }
+            if cand.dirty {
+                return (
+                    ReapDecision::QuarantineDirty(
+                        "worktree_is_dirty_or_has_hidden_index_flag".into(),
+                    ),
+                    Some(tag.clone()),
+                );
+            }
+            if cfg.reaper.require_merged_for_removal && !cand.merged_into_target {
+                return (
+                    ReapDecision::QuarantineUnmerged("branch_unmerged_into_target_ref".into()),
+                    Some(tag.clone()),
+                );
+            }
+            return (
+                ReapDecision::UnlockStaleLock(format!("dead_pid_clean_merged:{tag}")),
+                Some(tag.clone()),
+            );
+        }
         return keep("missing_lease_record", None);
     };
 
@@ -321,7 +368,19 @@ pub fn evaluate_candidate(
         probe,
     ) {
         OwnerVerdict::AliveOwner => {
-            return keep("owner_alive_matching_start_time", Some("alive_owner"))
+            if cfg.reaper.idle_ttl_secs > 0
+                && cand.state == SlotState::Active
+                && cand.active_git_marker.is_none()
+            {
+                let last = cand.last_activity_utc_ms.unwrap_or(lease.created_at_utc_ms);
+                if now_ms.saturating_sub(last) >= cfg.reaper.idle_ttl_secs.saturating_mul(1_000) {
+                    return (
+                        ReapDecision::ColdParkIdle("idle_ttl_exceeded_cold_park".into()),
+                        Some("alive_owner".into()),
+                    );
+                }
+            }
+            return keep("owner_alive_matching_start_time", Some("alive_owner"));
         }
         OwnerVerdict::UnknownOwner => return keep("process_status_unknown", Some("unknown")),
         OwnerVerdict::MissingOwner => "missing",
@@ -393,6 +452,34 @@ impl ReapReport {
     }
 }
 
+pub(crate) fn path_created_ms(path: &Path) -> Option<u64> {
+    let c = fs::symlink_metadata(path).ok()?.created().ok()?;
+    c.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+pub(crate) fn last_activity_utc_ms(wt_gitdir: &Path, now_ms: u64) -> Option<u64> {
+    let mut latest: Option<u64> = None;
+    for rel in ["locked", "index", "HEAD", "logs/HEAD"] {
+        let p = wt_gitdir.join(rel);
+        if !p.exists() {
+            continue;
+        }
+        let Ok(mt) = fs::symlink_metadata(&p).and_then(|m| m.modified()) else {
+            return Some(now_ms);
+        };
+        let ts = mt
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(now_ms, |d| d.as_millis() as u64);
+        if ts > now_ms {
+            return Some(now_ms);
+        }
+        latest = Some(latest.map_or(ts, |m| m.max(ts)));
+    }
+    latest
+}
+
 pub fn reap_pool(
     cfg: &Config,
     probe: &dyn ProcessProbe,
@@ -410,6 +497,7 @@ pub fn reap_pool(
     }
     let target_sha = resolve_ref(&common_dir, &cfg.pool.target_ref).unwrap_or_default();
     let now_ms = unix_now_ms();
+    let pending_res = bounded_cap::collect_pending_worktrees(cfg, &common_dir);
     let mut dirs: Vec<PathBuf> = fs::read_dir(&wt_admin)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -419,78 +507,58 @@ pub fn reap_pool(
     dirs.sort();
     let mut entries = Vec::new();
     for wt_gitdir in dirs {
-        let Ok(gd_raw) = fs::read_to_string(wt_gitdir.join("gitdir")) else {
-            continue;
-        };
-        let Some(slot_path) = Path::new(gd_raw.trim()).parent().map(Path::to_path_buf) else {
-            continue;
-        };
-        let is_reparse = !is_plain_path(&slot_path, true);
-        let branch = fs::read_to_string(wt_gitdir.join("HEAD"))
-            .unwrap_or_default()
-            .trim()
-            .strip_prefix("ref: refs/heads/")
-            .map_or_else(|| "detached".into(), ToOwned::to_owned);
-        let head_sha = resolve_head_sha(&wt_gitdir, &common_dir)
-            .map(|(s, _)| s)
-            .unwrap_or_default();
-        let locked = read_locked_reason(&wt_gitdir).unwrap_or_default();
-        let lease = LeaseRecord::read_from(&wt_gitdir, &cfg.pool.lock_namespace);
-        let state = if matches_infra_pattern(&slot_path, &cfg.pool.infra_path_patterns) {
-            SlotState::Infra
-        } else {
-            lease.as_ref().map_or_else(
-                || slot_pool::state_from_lock_reason(&locked, &cfg.pool.lock_namespace),
-                |l| l.state,
-            )
-        };
-        let (dirty, active_git_marker) = if is_reparse {
-            (false, None)
-        } else {
-            match inspect_worktree_dirty(&slot_path, &wt_gitdir) {
-                Ok(r) => (r.dirty, r.active_git_marker),
-                Err(_) => (true, Some("status_probe_failed".into())),
+        let pending = match &pending_res {
+            Ok(p) => p,
+            Err(reason) => {
+                let slot_s = fs::read_to_string(wt_gitdir.join("gitdir"))
+                    .ok()
+                    .and_then(|r| Path::new(r.trim()).parent().map(normalize_slash))
+                    .unwrap_or_default();
+                entries.push(ReapEntryReport {
+                    slot_path: slot_s,
+                    branch: "unknown".into(),
+                    state: "unknown".into(),
+                    owner_status: "skipped".into(),
+                    decision: "keep_protected".into(),
+                    reason: reason.clone(),
+                    applied: false,
+                });
+                continue;
             }
         };
-        let merged = !target_sha.is_empty()
-            && !head_sha.is_empty()
-            && is_ancestor(&cfg.pool.repo_root, &head_sha, &target_sha).unwrap_or(false);
-        let cand = ReapCandidate {
-            slot_path: slot_path.clone(),
-            wt_gitdir: wt_gitdir.clone(),
-            branch: branch.clone(),
-            head_sha,
-            state,
-            is_symlink_or_reparse: is_reparse,
-            dirty,
-            active_git_marker,
-            merged_into_target: merged,
-            lease,
+        let Some(cand) = bounded_cap::build_reap_candidate(
+            cfg,
+            &common_dir,
+            &wt_gitdir,
+            &target_sha,
+            pending,
+            probe,
+            now_ms,
+        ) else {
+            continue;
         };
-        let (decision, owner_status) = evaluate_candidate(cfg, &cand, probe, now_ms);
+        let (mut decision, mut owner_status) = evaluate_candidate(cfg, &cand, probe, now_ms);
         let mut applied = false;
-        if !dry_run {
-            match decision {
-                ReapDecision::UnlockStaleLock(_) => {
-                    let _ = fs::remove_file(wt_gitdir.join("locked"));
-                    let _ = fs::remove_file(LeaseRecord::lease_path(
-                        &wt_gitdir,
-                        &cfg.pool.lock_namespace,
-                    ));
-                    applied = true;
-                }
-                ReapDecision::RecycleToIdle(_)
-                    if slot_pool::release_slot(cfg, &slot_path, true).is_ok() =>
-                {
-                    applied = true
-                }
-                _ => {}
-            }
+        let eligible = matches!(
+            decision,
+            ReapDecision::UnlockStaleLock(_) | ReapDecision::RecycleToIdle(_)
+        );
+        if !dry_run && eligible {
+            applied = slot_pool::apply_reap_decision(
+                cfg,
+                &common_dir,
+                &wt_gitdir,
+                &cand.slot_path,
+                &target_sha,
+                probe,
+                &mut decision,
+                &mut owner_status,
+            );
         }
         entries.push(ReapEntryReport {
-            slot_path: normalize_slash(&slot_path),
-            branch,
-            state: state.as_str().into(),
+            slot_path: normalize_slash(&cand.slot_path),
+            branch: cand.branch,
+            state: cand.state.as_str().into(),
             owner_status: owner_status.unwrap_or_else(|| "skipped".into()),
             decision: decision.kind().into(),
             reason: decision.reason().into(),
@@ -548,6 +616,13 @@ mod tests {
             active_git_marker: None,
             merged_into_target: merged,
             lease,
+            locked_reason: String::new(),
+            reserved_reason: None,
+            protected_marker: None,
+            ignored_block: None,
+            admin_allowed: true,
+            last_activity_utc_ms: None,
+            dead_pid_fallback_ok: None,
         }
     }
 

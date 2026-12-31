@@ -27,7 +27,10 @@ Running multiple AI coding agents concurrently on a large Git repository breaks 
 
 ## Core Safety Guarantees
 
-- **Double-factor liveness `(pid, start_time_utc_ms)`**: On Windows via `OpenProcess` + `GetProcessTimes` + `GetExitCodeProcess`; on Linux via `/proc/<pid>/stat` + `/proc/stat`; on macOS via `ps -o etime=`. Unknown probes fail closed.
+- **Double-factor liveness `(pid, start_time_utc_ms)`**: On Windows via `OpenProcess` + `GetProcessTimes` + `GetExitCodeProcess`; on Linux via `/proc/<pid>/stat` + `/proc/stat`; on macOS via `ps -o etime=`. Unknown probes fail closed. Active owners renew leases via `heartbeat` matching `(pid, start_time_utc_ms)`. Bidirectional dead-PID unlocking (`unlock_dead_pid_merged`) remains opt-in and verifies start-time slack before releasing merged locks.
+- **Global bounded worktree pool**: `global_max_linked_worktrees` (default `12`, configurable via TOML or `--max-linked`) caps linked worktrees while excluding configured `infra_path_patterns`. `capacity-check --strict` exits with code `2` and emits `WORKTREE_POOL_CAPACITY_REACHED` when exceeded. Shared pool-lock revalidation (`revalidate_under_pool_lock`), pending-scope guards (`pending_scope_dirs`), and non-disposable ignored-file preservation (`preserve_non_disposable_ignored`) protect in-flight workspaces.
+- **Lossless atomic double-tree cold parking & cross-slot restore**: `park` captures `HEAD`, staged index, working-tree edits, and untracked files with a temporary `GIT_INDEX_FILE` + atomic `commit-tree` anchored under `parked_ref_prefix` (default `refs/wtforge-parked/`). `evict-idle` parks slots exceeding `idle_ttl_secs` (`1200` by default). `restore` restores any cold-parked session into a target directory or idle warm slot, and `migrate-legacy-parked` anchors legacy empty `snapshot_ref` records.
+- **Cone-mode sparse-checkout slimming**: `sparse-apply --dirs <a,b>`, `sparse-status`, and `sparse-disable` wrap cone-mode `git sparse-checkout` with path-traversal validation to slim large linked worktrees.
 - **Strict slot protection**: `idle` warm slots, `infra` slots, paths matching `infra_path_patterns`, protected branches (`main`, `master`, or configured list), symlinks / Windows reparse points (`0x400`), dirty worktrees, hidden index flags (`assume-unchanged` / `skip-worktree`), active Git operation markers (`index.lock`, `HEAD.lock`, `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `rebase-apply`, `rebase-merge`), and unmerged branches are never deleted or overwritten.
 - **Atomic writes & same-volume moves**: Seals, leases, clean caches, and merge queue state are written via `create_new` temporary files + flush + rename. Slot moves refuse cross-volume paths and retry transient Windows file locks with bounded backoff.
 - **Dry-run by default**: `reap` defaults to read-only inspection (`dry_run_default = true`); recycling or unlocking requires explicit `--apply`.
@@ -41,10 +44,19 @@ cp worktree-pool.example.toml worktree-pool.toml
 # Edit repo_root and pool_root in worktree-pool.toml (same filesystem/volume)
 
 worktree-pool config-check --config worktree-pool.toml
+worktree-pool capacity-check --config worktree-pool.toml --strict
 worktree-pool warm --config worktree-pool.toml
-worktree-pool acquire --config worktree-pool.toml --branch feature-1
+worktree-pool acquire --config worktree-pool.toml --branch feature-1 --pid <pid> --start-ms <ms>
+worktree-pool heartbeat --config worktree-pool.toml --slot /path/to/slot --pid <pid> --start-ms <ms> --lease-ttl 1800
 worktree-pool status --config worktree-pool.toml
 worktree-pool audit-collisions --config worktree-pool.toml --strict
+worktree-pool park --config worktree-pool.toml --slot /path/to/slot --session s1
+worktree-pool restore --config worktree-pool.toml --session s1 --dest /path/to/new-slot
+worktree-pool evict-idle --config worktree-pool.toml              # read-only dry-run
+worktree-pool migrate-legacy-parked --config worktree-pool.toml   # read-only dry-run
+worktree-pool sparse-apply --config worktree-pool.toml --slot /path/to/slot --dirs crates/core
+worktree-pool sparse-status --config worktree-pool.toml --slot /path/to/slot
+worktree-pool sparse-disable --config worktree-pool.toml --slot /path/to/slot
 worktree-pool reap --config worktree-pool.toml            # read-only dry-run
 worktree-pool reap --config worktree-pool.toml --apply    # reclaim eligible clean merged slots
 worktree-pool release --config worktree-pool.toml --slot /path/to/slot
@@ -64,7 +76,7 @@ worktree-pool train-run --config worktree-pool.toml
 
 ## Configuration
 
-All paths, branch prefixes, lock namespaces, retention policies, and verification hooks are injected via TOML (`--config`) or CLI overrides (`--repo`, `--pool-root`, etc.). See [worktree-pool.example.toml](worktree-pool.example.toml) for all sections (`[pool]`, `[reaper]`, `[collision]`, `[merge_train]`).
+All paths, branch prefixes, lock namespaces, retention policies, and verification hooks are injected via TOML (`--config`) or CLI overrides (`--repo`, `--pool-root`, `--max-linked`, etc.). Key bounded-pool and cold-park keys in `[pool]` and `[reaper]` include `global_max_linked_worktrees`, `parked_ref_prefix` (`refs/wtforge-parked/`), `parked_records_subdir`, `pending_scope_dirs`, `disposable_ignored_roots`, `idle_ttl_secs`, `unlock_dead_pid_merged`, `revalidate_under_pool_lock`, and `preserve_non_disposable_ignored`. See [worktree-pool.example.toml](worktree-pool.example.toml) for all sections (`[pool]`, `[reaper]`, `[collision]`, `[merge_train]`).
 
 ## FAQ
 
