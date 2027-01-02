@@ -136,11 +136,11 @@ fn try_open_exclusive_probe(path: &Path) -> Result<(), &'static str> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        return match OpenOptions::new().read(true).share_mode(0).open(path) {
+        match OpenOptions::new().read(true).share_mode(0).open(path) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err("pending_scope_busy"),
-        };
+        }
     }
     #[cfg(not(windows))]
     {
