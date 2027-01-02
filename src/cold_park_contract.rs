@@ -9,19 +9,14 @@ pub const DEFAULT_PARKED_RECORD_SCHEMA: &str = "worktree_pool.parked_slot.v1";
 pub const DEFAULT_PARKED_REF_PREFIX: &str = "refs/wtforge-parked/";
 pub const CAPACITY_REACHED_ERROR: &str = "WORKTREE_POOL_CAPACITY_REACHED";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ParkedSlotState {
+    #[default]
     WarmParked,
     ColdParked,
     Restoring,
     EvictedClean,
     Custom(String),
-}
-
-impl Default for ParkedSlotState {
-    fn default() -> Self {
-        Self::WarmParked
-    }
 }
 
 impl ParkedSlotState {

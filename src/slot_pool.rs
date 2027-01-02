@@ -649,6 +649,7 @@ pub(crate) fn release_slot_unlocked(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_reap_decision(
     cfg: &Config,
     common_dir: &Path,

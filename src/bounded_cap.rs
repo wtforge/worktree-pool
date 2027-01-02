@@ -43,7 +43,7 @@ fn slot_state_for_entry(cfg: &Config, slot_path: &Path, wt_gitdir: &Path) -> Slo
 pub fn check_global_capacity(cfg: &Config, common_dir: &Path) -> PoolCapacitySnapshot {
     let (mut warm_idle, mut active, mut warm_parked, mut cold_parked, mut infra) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
-    if let Some(rd) = fs::read_dir(common_dir.join("worktrees")).ok() {
+    if let Ok(rd) = fs::read_dir(common_dir.join("worktrees")) {
         for gd in rd.flatten().map(|e| e.path()) {
             let Some(slot) = fs::read_to_string(gd.join("gitdir"))
                 .ok()

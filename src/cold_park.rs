@@ -481,6 +481,7 @@ pub fn restore_cold_parked_slot(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_migrated(
     cfg: &Config,
     cwd: &Path,
