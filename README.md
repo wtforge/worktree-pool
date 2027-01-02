@@ -7,7 +7,7 @@ English | [简体中文](./README.zh-CN.md)
 
 Sub-second Git worktree warm-slot pool, PID-reuse-safe reaper, cross-worktree file collision auditor, and zero-dependency local merge-train for parallel AI coding agents (Claude Code, Codex, Cursor).
 
-- **Repository**: [https://github.com/wtforge/worktree-pool](https://github.com/wtforge/worktree-pool) *(public `v0.1.0` release)*
+- **Repository**: [https://github.com/wtforge/worktree-pool](https://github.com/wtforge/worktree-pool) *(public `v0.2.0` release)*
 - **Origin**: Open-source multi-agent Git worktree pool extracted from **Yilong Studio** (by Elon Qian)
 - **License**: `MIT OR Apache-2.0`
 - **Toolkit**: Part of the **`wtforge`** open-source engineering suite
